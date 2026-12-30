@@ -61,16 +61,33 @@ def build_workload(tokenizer, length, seed, case):
 
 
 POSITIONS = ("outside", "inside", "recent")
+REPLICATION_POSITIONS = ("far_outside", *POSITIONS)
+FRESH_FIRST_WORDS = ("bronze", "jade", "coral", "navy", "teal", "marble")
+FRESH_LAST_WORDS = ("button", "mirror", "beacon", "pencil", "basket", "drum")
+
+
+def replication_case(case, seed):
+    """Twelve phrases, each crossed with two of four shared filler streams."""
+    phrase, replicate = divmod(case, 2)
+    first_word, variant = divmod(phrase, 2)
+    answer = f"{FRESH_FIRST_WORDS[first_word]} {FRESH_LAST_WORDS[(first_word + variant) % 6]}"
+    filler = (phrase + 2 * replicate) % 4
+    return answer, filler, seed + 10_000 + 1009 * filler
+
+
 ADJECTIVES = ("amber", "cobalt", "copper", "golden", "ivory", "silver", "violet", "wooden")
 OBJECTS = ("anchor", "compass", "feather", "kettle", "lantern", "ribbon", "telescope", "violin")
 
 
-def build_position_workloads(tokenizer, length, window, decode_inputs, seed, case):
+def build_position_workloads(tokenizer, length, window, decode_inputs, seed, case, *, replication=False):
     """Move a single record among intact filler entries in the same token stream."""
     answers = [f"{adjective} {object_}" for adjective in ADJECTIVES for object_ in OBJECTS]
     Random(seed).shuffle(answers)
     answer = answers[case]
-    rng = Random(seed + 1009 * (case + 1))
+    filler_seed = seed + 1009 * (case + 1)
+    if replication:
+        answer, _, filler_seed = replication_case(case, seed)
+    rng = Random(filler_seed)
 
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False)
@@ -111,7 +128,14 @@ def build_position_workloads(tokenizer, length, window, decode_inputs, seed, cas
         raise ValueError("Prompt too short to place the record in three distinct positions")
     locations = (outside[-1], inside[0], recent[-1])
     workloads = {}
-    for name, offset in zip(POSITIONS, locations, strict=True):
+    positions = POSITIONS
+    if replication:
+        far = [offset for offset in outside if len(intro) + offset + len(record) <= boundary // 2]
+        if not far or far[-1] >= outside[-1]:
+            raise ValueError("Prompt too short for a distinct far-outside placement")
+        positions = REPLICATION_POSITIONS
+        locations = (far[-1], *locations)
+    for name, offset in zip(positions, locations, strict=True):
         fact_start = len(intro) + offset + len(label)
         workloads[name] = Workload(
             intro + filler[:offset] + record + filler[offset:] + suffix,

@@ -20,4 +20,4 @@ At 49.5 MiB, INT8 storage recovered two of the three complete passphrases. On th
 
 Tail perplexity stayed close across the three methods even as passphrase recall changed. The tail was mostly predictable archive entries, so its average next-token loss was less sensitive to the single early fact. Eviction also had the lowest median decode latency in this run. INT8 storage kept more tokens in attention and added dequantization work, and this experiment measured their combined cost.
 
-The result covers one model, three synthetic prompts, one budget, and one GPU backend. The latency applies to this MPS implementation. A separate Tesla T4 Colab pilot is summarized in the README. The 24-prompt follow-up experiments remain unmeasured.
+The result covers one model, three synthetic prompts, one budget, and one GPU backend. The latency applies to this MPS implementation. A separate Tesla T4 Colab pilot is summarized in the README. The completed Modal T4 studies are described in the [write-up](POST.md).

@@ -1,0 +1,5 @@
+position,paired_cases,int8_only,eviction_only,same_recall,int8_minus_eviction_recall_pp,median_paired_int8_minus_eviction_answer_nll
+far_outside,24,24,0,0,100.0,-8.43523749212424
+outside,24,23,0,1,95.83333333333333,-9.215510562062263
+inside,24,0,1,23,-4.166666666666667,0.07067785722513993
+recent,24,0,0,24,0.0,0.1013674338658651

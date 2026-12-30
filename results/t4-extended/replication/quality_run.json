@@ -1,0 +1,21 @@
+{
+  "protocol": 1,
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "device": "cuda",
+  "gpu": "Tesla T4",
+  "platform": "Linux-7.3.4-x86_64-with-glibc2.41",
+  "torch": "2.7.1+cu126",
+  "transformers": "4.51.3",
+  "cuda": "12.6",
+  "attention": "torch SDPA",
+  "seed": 42,
+  "prompt_tokens": 8160,
+  "generated_tokens": 33,
+  "chunk": 128,
+  "sinks": 4,
+  "eviction_window": 4220,
+  "shared_budget_bytes": 51904512,
+  "workload": "balanced_phrase_filler_v1",
+  "cases": 24
+}

@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import platform
+import re
 from math import exp, isfinite
 from pathlib import Path
 from random import Random
@@ -18,7 +19,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from benchmark import MODEL, REVISION, decode_step, forward, prefill, score_answer, sync
 from kv_cache import CacheLayout, LabCache
 from report import STRATEGIES, write_csv
-from workload import POSITIONS, build_position_workloads
+from workload import POSITIONS, REPLICATION_POSITIONS, build_position_workloads, replication_case
 
 
 QUALITY_FIELDS = (
@@ -91,9 +92,9 @@ def quality_trial(model, tokenizer, workload, layout, strategy, args, device):
     }
 
 
-def quality_summary(rows):
+def quality_summary(rows, positions=POSITIONS):
     summary = []
-    for position in POSITIONS:
+    for position in positions:
         by_case = {}
         for row in rows:
             if row["position"] == position:
@@ -119,9 +120,9 @@ def quality_summary(rows):
     return summary
 
 
-def quality_pairs(rows):
+def quality_pairs(rows, positions=POSITIONS):
     summary = []
-    for position in POSITIONS:
+    for position in positions:
         eviction = {row["case"]: row for row in rows
                     if row["position"] == position and row["strategy"] == "eviction"}
         compression = {row["case"]: row for row in rows
@@ -147,9 +148,17 @@ def quality_pairs(rows):
 
 @torch.inference_mode()
 def timing_trial(model, ids, tokens, layout, strategy, args, device):
+    sync(device)
+    measure_peak = args.cuda_peaks and device.type == "cuda"
+    if measure_peak:
+        torch.cuda.reset_peak_memory_stats(device)
     cache = LabCache(layout, strategy, device)
     for chunk in ids.split(args.chunk, dim=1):
         forward(model, cache, chunk)
+    if measure_peak:
+        sync(device)
+        peak_prefill = torch.cuda.max_memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
     for token in tokens[:args.warmup]:
         decode_step(model, cache, token)
     sync(device)
@@ -158,7 +167,7 @@ def timing_trial(model, ids, tokens, layout, strategy, args, device):
         decode_step(model, cache, token)
     sync(device)
     steps = len(tokens) - args.warmup
-    return {
+    result = {
         "strategy": strategy, "warmup_steps": args.warmup, "timed_steps": steps,
         "decode_ms_per_token": (perf_counter() - start) * 1000 / steps,
         "stored_kv_bytes": cache.storage_bytes,
@@ -166,6 +175,11 @@ def timing_trial(model, ids, tokens, layout, strategy, args, device):
             args.prompt_tokens + args.warmup + 1, cache.capacity
         ),
     }
+    if args.cuda_peaks:
+        peak_decode = torch.cuda.max_memory_allocated(device) if measure_peak else None
+        result.update(cuda_peak_prefill_bytes=peak_prefill if measure_peak else None,
+                      cuda_peak_decode_bytes=peak_decode)
+    return result
 
 
 def timing_summary(rows):
@@ -189,6 +203,11 @@ def timing_summary(rows):
                 pair[strategy] - pair["eviction"] for pair in pairs
             ),
         })
+        for field in ("cuda_peak_prefill_bytes", "cuda_peak_decode_bytes"):
+            peaks = [int(row[field]) for row in rows if row["strategy"] == strategy
+                     and groups[row["repeat"]].keys() == STRATEGIES.keys() and row.get(field)]
+            if peaks:
+                results[-1][f"max_{field}"] = max(peaks)
     return results
 
 
@@ -215,26 +234,34 @@ def register_run(path, settings):
 
 
 def run_quality(model, tokenizer, layout, args, device, settings):
+    replication = args.phase == "replication"
+    positions = REPLICATION_POSITIONS if replication else POSITIONS
+    if replication:
+        settings = dict(settings, workload="balanced_phrase_filler_v1")
     register_run(args.out / "quality_run.json", dict(settings, cases=args.cases))
     path = args.out / "quality_trials.csv"
-    rows = load_trials(path, QUALITY_FIELDS)
+    fields = (*QUALITY_FIELDS, "filler_id") if replication else QUALITY_FIELDS
+    rows = load_trials(path, fields)
     completed = {(int(r["case"]), r["position"], r["strategy"]) for r in rows}
     window = layout.capacity("eviction") - layout.sinks
     for case in range(args.cases):
         workloads = build_position_workloads(
             tokenizer, args.prompt_tokens, window, args.generated_tokens - 1, args.seed, case,
+            replication=replication,
         )
-        for position in ordered(POSITIONS, args.seed + 1, case):
-            position_index = POSITIONS.index(position)
+        for position in ordered(positions, args.seed + 1, case):
+            position_index = positions.index(position)
             for order, strategy in enumerate(ordered(STRATEGIES, args.seed, case + position_index)):
                 if (case, position, strategy) in completed:
                     continue
                 print(f"Quality case {case + 1}/{args.cases} · {position} · {strategy}", flush=True)
                 result = quality_trial(model, tokenizer, workloads[position], layout, strategy, args, device)
                 rows.append(dict(result, case=str(case), position=position, execution_order=order))
-                write_csv(path, rows, QUALITY_FIELDS)
-        save_summary(args.out / "quality_summary.csv", quality_summary(rows))
-        save_summary(args.out / "quality_pairs.csv", quality_pairs(rows))
+                if replication:
+                    rows[-1]["filler_id"] = replication_case(case, args.seed)[1]
+                write_csv(path, rows, fields)
+        save_summary(args.out / "quality_summary.csv", quality_summary(rows, positions))
+        save_summary(args.out / "quality_pairs.csv", quality_pairs(rows, positions))
 
 
 def run_timing(model, tokenizer, layout, args, device, settings):
@@ -251,12 +278,16 @@ def run_timing(model, tokenizer, layout, args, device, settings):
     if len(fixed_ids) != args.generated_tokens - 1:
         raise ValueError("The requested timing stream exceeds the fixed continuation")
     tokens = torch.tensor([fixed_ids], device=device).split(1, dim=1)
+    if args.cuda_peaks:
+        settings = dict(settings, cuda_peak_allocated=True)
     register_run(args.out / "timing_run.json", dict(
         settings, repeats=args.repeats, warmup_steps=args.warmup, fixed_input_ids=fixed_ids,
         prompt_case=0, position="recent",
     ))
     path = args.out / "timing_trials.csv"
-    rows = load_trials(path, TIMING_FIELDS)
+    peak_fields = ("cuda_peak_prefill_bytes", "cuda_peak_decode_bytes")
+    fields = (*TIMING_FIELDS, *peak_fields) if args.cuda_peaks else TIMING_FIELDS
+    rows = load_trials(path, fields)
     completed = {(int(r["repeat"]), r["strategy"]) for r in rows}
     for repeat in range(args.repeats):
         for order, strategy in enumerate(ordered(STRATEGIES, args.seed, repeat)):
@@ -265,13 +296,114 @@ def run_timing(model, tokenizer, layout, args, device, settings):
             print(f"Timing repeat {repeat + 1}/{args.repeats} · {strategy}", flush=True)
             result = timing_trial(model, ids, tokens, layout, strategy, args, device)
             rows.append(dict(result, repeat=str(repeat), execution_order=order))
-            write_csv(path, rows, TIMING_FIELDS)
+            write_csv(path, rows, fields)
         save_summary(args.out / "timing_summary.csv", timing_summary(rows))
+
+
+DIAGNOSTIC_FIELDS = (
+    "case", "position", "expected_answer",
+    "full_answer", "int8_answer", "full_label", "int8_label",
+    "first_divergence_index", "shared_prefix_token_ids",
+    "full_token_id", "int8_token_id", "full_token_text", "int8_token_text",
+    "p_full_token_under_full", "p_full_token_under_int8",
+    "p_int8_token_under_full", "p_int8_token_under_int8",
+    "canonical_next_token_id", "p_canonical_under_full", "p_canonical_under_int8",
+)
+
+
+def answer_label(answer, expected, hit):
+    if hit:
+        return "exact"
+    compact_answer = re.sub(r"[\s\W_]+", "", answer.casefold())
+    compact_expected = expected.casefold().replace(" ", "")
+    if compact_answer == compact_expected:
+        return "formatting_only"
+    return "other"
+
+
+@torch.inference_mode()
+def diagnose_pair(model, tokenizer, workload, layout, args, device):
+    inputs = torch.tensor([workload.input_ids], device=device)
+    caches = [LabCache(layout, strategy, device) for strategy in ("full", "compression")]
+    logits = []
+    for cache in caches:
+        for chunk in inputs.split(args.chunk, dim=1):
+            hidden = forward(model, cache, chunk)
+        logits.append(model.lm_head(hidden[:, -1:, :]))
+
+    eos = model.generation_config.eos_token_id
+    eos_ids = [eos] if isinstance(eos, int) else (eos or [])
+    canonical = tokenizer.encode(workload.answer, add_special_tokens=False)
+    generated = [[], []]
+    divergence = {}
+    for step in range(args.generated_tokens):
+        active = [not tokens or tokens[-1] not in eos_ids for tokens in generated]
+        next_ids = [int(logit.argmax().item()) if live else None for logit, live in zip(logits, active)]
+        full_id, int8_id = next_ids
+        if all(active) and full_id != int8_id and not divergence:
+            prefix = generated[0]
+            divergence = {
+                "first_divergence_index": step,
+                "shared_prefix_token_ids": json.dumps(prefix),
+                "full_token_id": full_id, "int8_token_id": int8_id,
+                "full_token_text": tokenizer.decode([full_id]),
+                "int8_token_text": tokenizer.decode([int8_id]),
+            }
+            targets = {"full_token": full_id, "int8_token": int8_id}
+            if step < len(canonical) and prefix == canonical[:step]:
+                targets["canonical"] = canonical[step]
+                divergence["canonical_next_token_id"] = canonical[step]
+            for name, logit in zip(("full", "int8"), logits):
+                probabilities = logit[0, 0].float().softmax(dim=-1)
+                for label, token_id in targets.items():
+                    divergence[f"p_{label}_under_{name}"] = probabilities[token_id].item()
+        for index, token_id in enumerate(next_ids):
+            if token_id is None:
+                continue
+            generated[index].append(token_id)
+            if token_id not in eos_ids and step + 1 < args.generated_tokens:
+                token = torch.tensor([[token_id]], device=device)
+                logits[index] = model.lm_head(forward(model, caches[index], token))
+        if all(tokens[-1] in eos_ids for tokens in generated):
+            break
+    result = {"expected_answer": workload.answer, **divergence}
+    for name, tokens in zip(("full", "int8"), generated):
+        answer, hit = score_answer(tokenizer, tokens, workload.answer, eos_ids)
+        result[f"{name}_answer"] = answer
+        result[f"{name}_label"] = answer_label(answer, workload.answer, hit)
+    return result
+
+
+def run_diagnostics(model, tokenizer, layout, args, device, settings):
+    window = layout.capacity("eviction") - layout.sinks
+    register_run(args.out / "diagnostics_run.json", dict(
+        settings, pilot_case_count=args.cases, target_first_words=["copper", "ivory"],
+    ))
+    output_file = args.out / "diagnostics.csv"
+    rows = load_trials(output_file, DIAGNOSTIC_FIELDS)
+    completed = {(int(row["case"]), row["position"]) for row in rows}
+    matched = 0
+    for case in range(args.cases):
+        workloads = build_position_workloads(
+            tokenizer, args.prompt_tokens, window, args.generated_tokens - 1, args.seed, case,
+        )
+        if workloads["recent"].answer.split()[0] not in ("copper", "ivory"):
+            continue
+        matched += 1
+        for position, workload in workloads.items():
+            if (case, position) in completed:
+                continue
+            print(f"Diagnostics case {case} · {workload.answer} · {position}", flush=True)
+            result = diagnose_pair(model, tokenizer, workload, layout, args, device)
+            rows.append(dict(result, case=case, position=position))
+            write_csv(output_file, rows, DIAGNOSTIC_FIELDS)
+    if not matched:
+        raise ValueError("No copper or ivory phrases in the selected pilot cases")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("quality", "timing"))
+    parser.add_argument("phase", choices=("quality", "timing", "replication", "diagnostics"))
     parser.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
     parser.add_argument("--out", type=Path, default=Path("runs/followup"))
     parser.add_argument("--cases", type=int, default=24)
@@ -281,7 +413,10 @@ def main():
     parser.add_argument("--generated-tokens", type=int, default=33)
     parser.add_argument("--chunk", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cuda-peaks", action="store_true")
     args = parser.parse_args()
+    if args.phase == "replication" and args.cases > 24:
+        parser.error("Replication has 24 phrase/filler pairs")
     if not (1 <= args.cases <= 64 and args.repeats > 0 and args.chunk > 0
             and 1 <= args.warmup < args.generated_tokens - 1 and args.prompt_tokens > 0):
         parser.error("Use 1–64 cases, positive repeat/prompt/chunk sizes, and leave timed decode steps after warmup.")
@@ -313,7 +448,8 @@ def main():
         "shared_budget_bytes": layout.shared_budget_bytes,
     }
     args.out.mkdir(parents=True, exist_ok=True)
-    run = run_quality if args.phase == "quality" else run_timing
+    run = {"quality": run_quality, "replication": run_quality,
+           "diagnostics": run_diagnostics, "timing": run_timing}[args.phase]
     run(model, tokenizer, layout, args, device, settings)
 
 

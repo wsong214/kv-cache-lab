@@ -4,6 +4,16 @@ I used a question from my transformer coursework to design a small inference lab
 
 The test uses [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct), one prompt at a time, and one GPU. Each of three deterministic 8,160-token prompts has a two-word passphrase near the opening, a long set of synthetic archive entries, and a question about the passphrase at the end. The passphrase falls outside both the four attention sinks and the recent-token window by the final query. Every method sees the same cases. I seed the starting strategy order and rotate it for each case so each strategy runs once in each position.
 
+## Completed T4 study
+
+At the shared **49.5 MiB** KV budget, INT8 recovered **23/24** facts just outside the eviction window and eviction recovered **0/24**. Just inside the window, eviction recovered **24/24** and INT8 recovered **23/24**. Both recovered **24/24** near the final question.
+
+The extended Modal run completed 288 recall trials, 30 token-level diagnostic replays, and 54 timing trials on a Tesla T4. In fixed-input timing at 8,160 prompt tokens, median decode latency was **22.36 ms/token** for eviction, **25.11** for full FP16, and **31.68** for INT8. At 16,352 tokens, both constrained caches used 99 MiB of persistent KV. Peak prefill allocation was approximately 1,098 MiB for eviction and 1,131 MiB for INT8, compared with 1,215 MiB for full FP16.
+
+[Write-up](POST.md) · [Extended results and run settings](results/t4-extended) · [First Modal T4 study](results/t4-study)
+
+![Exact passphrase recall by position](results/t4-extended/recall_by_position.png)
+
 ## Pilot results
 
 The completed Colab pilot used a Tesla T4 GPU and three paired 8,160-token prompts. The early passphrase was outside the eviction window. Each percentage represents three cases.
@@ -16,7 +26,7 @@ The completed Colab pilot used a Tesla T4 GPU and three paired 8,160-token promp
 
 At the shared budget, INT8 retained more early facts in this small sample and took about 40% longer per decode token than eviction. Tail perplexity differed much less than recall. The average covers mostly synthetic archive text, while recall tests a single early fact. The CUDA peak includes the model and temporary allocations as well as the KV cache. The full-cache baseline recovered all three facts.
 
-These are pilot results for one model, three prompts, and one budget. A single case changes recall by one third. The 24-prompt fact-position, answer-loss, and repeated timing experiments in the updated notebook are **not yet measured**. The earlier Apple M3 Pro run is preserved separately and used the same three prompts.
+These are pilot results for one model, three prompts, and one budget. A single case changes recall by one third. The completed Modal follow-ups are reported above. The earlier Apple M3 Pro run is preserved separately and used the same three prompts.
 
 [CUDA results](results/cuda-t4/results.csv) · [CUDA trial answers](results/cuda-t4/trials.csv) · [CUDA run settings](results/cuda-t4/run.json) · [Apple results and lab notes](LAB.md)
 
@@ -47,6 +57,44 @@ Quality and timing can also run separately from the command line. Both save comp
 ```sh
 python followup.py quality --cases 24 --out runs/followup
 python followup.py timing --repeats 6 --out runs/followup
+```
+
+### Run the follow-up on Modal
+
+Install the Modal CLI and authenticate with your Modal account, then launch the T4 job from the project directory.
+
+```sh
+python -m pip install modal==1.7.1
+modal token set
+modal run --detach modal_lab.py --run-id t4-study
+```
+
+The default run performs the 24-prompt quality study and six paired timing repeats. A shorter check uses `modal run modal_lab.py --smoke --run-id t4-smoke`. Modal GPU compute and volume storage may incur charges. The job uses a 24-hour timeout.
+
+Results are checkpointed approximately once a minute to the Modal volume `kv-cache-lab-results`, under the run ID. Use the same command and run ID to resume an interrupted run with the same settings and source files. Run IDs must be unique across concurrent jobs. Use `--phase quality` or `--phase timing` to run one phase. When attached, a completed job downloads `runs/modal-t4-study.zip`. For a detached job or an interruption, retrieve the persisted files with:
+
+```sh
+modal volume get kv-cache-lab-results /t4-study runs/modal-t4-study
+```
+
+Keep the run settings and source hashes with the raw CSVs. Modal timing is specific to the allocated T4 and software environment.
+
+### Run the extended study on Modal
+
+```sh
+modal run --detach modal_lab.py --phase extended --run-id t4-extended
+```
+
+The extended study writes three result sets to the same run folder on the Modal volume.
+
+- **Replication** crosses 12 fresh phrases with two filler streams each. The 24 matched cases use four shared filler streams and balance the six first words. Every case moves the fact through four positions and runs all three caches, for 288 quality trials. The trial CSV records the phrase, filler ID, and exact token offsets.
+- **Diagnostics** replays the original copper and ivory cases under full FP16 and INT8. The CSV records both answers, formatting-only misses, and the probability each model assigns to both chosen tokens at the first divergence after an identical prefix. It also records the canonical answer token probability when that prefix matches the canonical tokenization.
+- **Timing** tests 4,064, 8,160, and 16,352 prompt tokens with six paired repeats at each length. Each length matches the compressed and evicted KV allocation. CUDA peaks count allocated bytes including model weights, persistent KV, and temporary tensors. The prefill and decode peaks are recorded separately. The decode peak includes its warmup.
+
+Use the same command and run ID to resume. The following command retrieves the output, including partial results, from the volume.
+
+```sh
+modal volume get kv-cache-lab-results /t4-extended runs/modal-t4-extended
 ```
 
 For a local run with Python 3.10–3.12 and a CUDA GPU:
